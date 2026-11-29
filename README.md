@@ -174,10 +174,15 @@ INFINITE は据え置き難易度なので、`good` でも20分（セクター40
 ## 検証
 
 ```bash
-npm run build       # TypeScript + production build
-npm test            # Playwright 36件
+npm run build       # TypeScript + production build + Pages path check
+npm run lint        # ESLint（TypeScript / React Hooks）
+npm run test:unit   # Vitest 17件（保存データ・経済・解放の純粋ロジック）
+npm run test:e2e    # Playwright 40件（UI・操作・キャンペーン・モバイル・描画・保存耐性）
+npm test            # 上記2つをまとめて実行
 npm run playtest -- 100 wraith STAGE001 level 1 progression fast
 ```
+
+`npm test` は **ユニット 17 件 + E2E 40 件** です。ユニット側は `localStorage` が壊れている場合・保存値が破損している場合・ステージ最終面の解放など、ブラウザを起動せずに検証したい規則を担当します。E2E は実際の描画と入力が必要なものだけに絞ってあります。
 
 `playtest` は開発サーバー起動中に、回避・回収・武器スキル・残響・ZERO・RIFTを行うボットで実際に戦闘します。ボス戦では手動照準をボスへ合わせ、撃破後は残敵掃討へ戻ります。ページ例外・ブラウザクラッシュ・予期しないページ遷移も記録します。ログとスクリーンショットは `test-results/` に保存されます。
 
@@ -260,9 +265,22 @@ git commit -m "Capture demo footage for 2026-11-24-2ffeaec"
 - React 19 + TypeScript + Vite
 - Canvas 2Dによる固定時間刻みのゲームエンジン
 - Lucideアイコン、同梱フォント、生成キーアート
-- PlaywrightによるUI・操作・キャンペーン・モバイル・描画性能の回帰テスト
+- Vitestによる永続化・経済・解放ロジックのユニットテスト、PlaywrightによるUI・操作・キャンペーン・モバイル・描画性能の回帰テスト
+- GitHub Actions の `ci.yml`（PR ごとに lint / 型チェック / build / ユニット / E2E）と `deploy-pages.yml`（main へのマージで公開）
 
 主要なゲームロジックは `src/game/GameEngine.ts`、発光スプライトの生成は `src/game/sprites.ts`、ボス定義と出現順は `src/game/bosses.ts`、進化は `src/game/upgrades.ts`、100ステージの生成・スケーリングは `src/game/levels.ts`、永続EXPと％初期ボーナスは `src/game/campaign.ts`、UIは `src/App.tsx` と `src/styles.css` にあります。
+
+保存まわりは3ファイルに分かれています。
+
+- `src/game/storage.ts` — すべてのキー（`STORAGE_KEYS`）と、`localStorage` が例外を投げる環境でのフォールバック。`readInt` が値を範囲内に丸めるため、保存値が壊れていても `NaN` がロジックへ漏れません。保存形式を変えたときは `STORAGE_SCHEMA_VERSION` を上げ、`initializeStorage()` に移行処理を足します。
+- `src/game/campaign.ts` — 永続EXP、初期ボーナスの購入・返金・整形。
+- `src/game/records.ts` — ベストスコア、最深セクター、ステージ解放。`GameEngine` から切り出したので、1ステージ走らせなくてもユニットテストできます。
+
+`GameEngine.ts` は依然として戦闘・入力・描画を持つ大きなファイルです。新しい永続化や経済の規則は、この3ファイルのいずれかに置いてください。
+
+### コントリビューション
+
+開発の流れ、テストの書き分け、デモ撮影のルールは [`CONTRIBUTING.md`](CONTRIBUTING.md) にまとめています。
 
 ### 描画性能
 
@@ -277,3 +295,7 @@ Canvas 2D では `shadowBlur` と `globalCompositeOperation = 'lighter'` の併�
 | 混合フレーム全体（弾150・敵40・粒子300） | 977ms | 13.3ms |
 
 新しいエフェクトを追加するときは `shadowBlur` を直接使わず、`sprites.ts` の `haloSprite`（背後に敷く滲み）／`glowSprite`（自ら光る物体）／`beamSprite`（長い帯）／`buildBackgroundSprite` を経由してください。`bullet drawing stays off the shadowBlur slow path` テストが、この退行を検出します。
+
+## ライセンス
+
+MIT License（[`LICENSE`](LICENSE)）。

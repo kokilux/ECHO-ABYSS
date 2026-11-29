@@ -1718,3 +1718,84 @@ test.describe('touch layout', () => {
     expect(overflow).toBe(false);
   });
 });
+
+// Save data is written by the game itself and can also be edited by hand or by
+// a future version, so a corrupted or unavailable profile must not break the
+// title screen, the stage list or the end-of-run flow.
+test.describe('resilient persistence', () => {
+  test('a corrupted profile cannot unlock stages or freeze progression', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+
+    await page.evaluate(() => {
+      localStorage.setItem('echo-abyss-unlocked-level', 'not-a-number');
+      localStorage.setItem('echo-abyss-best-standard', 'NaN');
+      localStorage.setItem('echo-abyss-initial-bonuses', '{ broken json');
+    });
+    await page.reload();
+    await expect(page.getByRole('button', { name: /潜行を開始/ })).toBeVisible();
+
+    // The stage list must stay readable and locked past stage 1.
+    await page.getByRole('button', { name: 'LEVEL', exact: true }).click();
+    await expect(page.locator('.level-setup-heading')).toContainText('001 / 100 UNLOCKED');
+    await expect(page.getByRole('button', { name: /レベル001を開始/ })).toBeEnabled();
+    await expect(page.getByRole('button', { name: /レベル2 .*ロック中/ })).toBeDisabled();
+
+    // Clearing stage 1 still records the next unlock.
+    const unlocked = await page.evaluate(async () => {
+      const engine = (window as any).__ECHO__;
+      await engine.start('wraith', 'standard', 'CORRUPT-PROFILE', 'level', 1);
+      engine.enemies = [];
+      engine.gameOver(true);
+      return localStorage.getItem('echo-abyss-unlocked-level');
+    });
+    expect(unlocked).toBe('2');
+    expect(errors).toEqual([]);
+  });
+
+  test('the game still starts when storage throws', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    // Simulate private browsing / blocked site data before the app boots.
+    await page.addInitScript(() => {
+      const fail = () => { throw new DOMException('storage is blocked', 'SecurityError'); };
+      Storage.prototype.getItem = fail;
+      Storage.prototype.setItem = fail;
+      Storage.prototype.removeItem = fail;
+    });
+    await page.reload();
+    await expect(page.getByRole('button', { name: /潜行を開始/ })).toBeVisible();
+    await page.getByRole('button', { name: /潜行を開始/ }).click();
+    await expect.poll(async () => (await snapshot(page)).status).toBe('running');
+    expect(errors).toEqual([]);
+  });
+
+  test('menu keys stay usable outside a run', async ({ page }) => {
+    const helper = page.getByRole('button', { name: '遊び方' });
+    await helper.focus();
+    const defaultPrevented = await helper.evaluate(element => {
+      const event = new KeyboardEvent('keydown', { code: 'Space', bubbles: true, cancelable: true });
+      element.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(defaultPrevented).toBe(false);
+
+    // Arrow keys must scroll the menu instead of being swallowed.
+    const arrowPrevented = await page.evaluate(() => {
+      const event = new KeyboardEvent('keydown', { code: 'ArrowDown', bubbles: true, cancelable: true });
+      document.body.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(arrowPrevented).toBe(false);
+
+    // During a run the same keys belong to the game and are consumed.
+    await page.getByRole('button', { name: /潜行を開始/ }).click();
+    await expect.poll(async () => (await snapshot(page)).status).toBe('running');
+    const inRunPrevented = await page.evaluate(() => {
+      const event = new KeyboardEvent('keydown', { code: 'ArrowDown', bubbles: true, cancelable: true });
+      document.body.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(inRunPrevented).toBe(true);
+  });
+});

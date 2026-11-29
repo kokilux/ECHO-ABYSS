@@ -1,4 +1,4 @@
-import type { Stats, UpgradeDefinition } from './types';
+import type { UpgradeDefinition } from './types';
 
 // Names lead with their function; enName preserves the world's more poetic flavor.
 export const UPGRADES: UpgradeDefinition[] = [

@@ -1,7 +1,8 @@
 import type { Stats } from './types';
+import { readInt, readString, STORAGE_KEYS, writeString } from './storage';
 
-export const CAMPAIGN_XP_KEY = 'echo-abyss-campaign-xp';
-export const CAMPAIGN_LOADOUT_KEY = 'echo-abyss-initial-bonuses';
+export const CAMPAIGN_XP_KEY = STORAGE_KEYS.campaignXp;
+export const CAMPAIGN_LOADOUT_KEY = STORAGE_KEYS.bonusLoadout;
 export const MAX_BONUS_RANK = 20;
 export const TOTAL_BONUS_RANKS = 120;
 const RANK_COST_CURVE = 18;
@@ -64,8 +65,7 @@ export const INITIAL_BONUSES: InitialBonusDefinition[] = [
 ];
 
 export function readCampaignXp() {
-  const value = Number(localStorage.getItem(CAMPAIGN_XP_KEY) ?? 0);
-  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  return readInt(CAMPAIGN_XP_KEY, { min: 0, fallback: 0 });
 }
 
 export function getBonusUpgradeCost(id: InitialBonusId, currentRank: number) {
@@ -107,7 +107,7 @@ export function readInitialBonuses() {
   try {
     // Existing saved ranks remain owned; the campaign XP value is now the
     // spendable balance rather than a shared-point unlock threshold.
-    const parsed = JSON.parse(localStorage.getItem(CAMPAIGN_LOADOUT_KEY) ?? '{}') as BonusLoadout;
+    const parsed = JSON.parse(readString(CAMPAIGN_LOADOUT_KEY) ?? '{}') as BonusLoadout;
     return sanitizeBonusLoadout(parsed);
   } catch {
     return {} as BonusLoadout;
@@ -117,8 +117,8 @@ export function readInitialBonuses() {
 function storeCampaign(xp: number, loadout: BonusLoadout) {
   const sanitized = sanitizeBonusLoadout(loadout);
   const availableXp = Math.max(0, Math.floor(xp));
-  localStorage.setItem(CAMPAIGN_XP_KEY, String(availableXp));
-  localStorage.setItem(CAMPAIGN_LOADOUT_KEY, JSON.stringify(sanitized));
+  writeString(CAMPAIGN_XP_KEY, String(availableXp));
+  writeString(CAMPAIGN_LOADOUT_KEY, JSON.stringify(sanitized));
   return { xp: availableXp, loadout: sanitized };
 }
 
@@ -167,11 +167,11 @@ export function getStageXp(stage: number, firstClear: boolean) {
 }
 
 export function awardStageClear(stage: number) {
-  const clearKey = `echo-abyss-level-${stage}-clear`;
-  const firstClear = localStorage.getItem(clearKey) !== '1';
+  const clearKey = STORAGE_KEYS.levelClear(stage);
+  const firstClear = readString(clearKey) !== '1';
   const xpEarned = getStageXp(stage, firstClear);
   const totalXp = readCampaignXp() + xpEarned;
-  localStorage.setItem(CAMPAIGN_XP_KEY, String(totalXp));
-  localStorage.setItem(clearKey, '1');
+  writeString(CAMPAIGN_XP_KEY, String(totalXp));
+  writeString(clearKey, '1');
   return { xpEarned, totalXp, firstClear };
 }

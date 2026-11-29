@@ -10,8 +10,20 @@ import path from 'node:path';
 // node scripts/probe.mjs '<json config>'
 // config: [{ mode:'level', stage:1, meta:'none'|'progression'|'max', policies:['ace','good','casual'], seeds:['A','B'], seconds:90 }]
 
-const configs = JSON.parse(process.argv[2] ?? '[]');
-if (!configs.length) throw new Error('pass a JSON array of probe configs');
+const usage = `usage: node scripts/probe.mjs '[{"mode":"level","stage":30,"policies":["ace","good"],"seconds":120}]'`;
+let configs;
+try {
+  configs = JSON.parse(process.argv[2] ?? '[]');
+} catch (error) {
+  console.error(`Could not parse the probe config as JSON: ${error.message}`);
+  console.error(usage);
+  process.exit(1);
+}
+if (!Array.isArray(configs) || !configs.length) {
+  console.error('Pass a JSON array of probe configs.');
+  console.error(usage);
+  process.exit(1);
+}
 
 await inflate(path.resolve('node_modules/@sparticuz/chromium/bin/al2023.tar.br'));
 setupLambdaEnvironment('/tmp/al2023/lib');
@@ -51,7 +63,7 @@ await page.evaluate(async () => {
     casual: { reaction: 0.36, avoid: 118, noise: 0.34, dashAt: 30, dash: false, skills: true, track: 4, lapseEvery: 6, lapseFor: 0.5 },
   };
 
-  function worldInput(engine, cfg, mem, dt) {
+  function worldInput(engine, cfg, mem) {
     const p = engine.player;
     const now = engine.elapsed;
     // Human reaction: decisions are refreshed on an interval, not per frame.
@@ -164,7 +176,7 @@ await page.evaluate(async () => {
     const cfg = SKILL[policy];
     const mem = { next: 0, x: 0, y: 0 };
     const dt = 1 / 60;
-    let hpLoss = 0, hits = 0, minHp = engine.player.hp, lastHp = engine.player.hp;
+    let hpLoss = 0, hits = 0, minHp = engine.player.hp;
     let peakEnemies = 0, peakProjectiles = 0, sumEnemies = 0, samples = 0;
     const timeline = [];
     let nextStamp = 0;
@@ -182,8 +194,6 @@ await page.evaluate(async () => {
     engine.enemyShot = (...args) => { shotsFired++; return originalShot(...args); };
     const originalSpawn = engine.spawnEnemy.bind(engine);
     engine.spawnEnemy = (...args) => { spawned++; return originalSpawn(...args); };
-    let shotsBySector = {};
-
     let steps = 0;
     const maxSteps = Math.round(seconds / dt);
     while (steps < maxSteps) {
@@ -201,7 +211,7 @@ await page.evaluate(async () => {
       if (engine.status === 'gameover') break;
       if (engine.status === 'paused') { engine.resume(); continue; }
 
-      const move = worldInput(engine, cfg, mem, dt);
+      const move = worldInput(engine, cfg, mem);
       engine.touchMove.x = move.x; engine.touchMove.y = move.y;
       engine.update(dt);
       steps++;
@@ -219,7 +229,6 @@ await page.evaluate(async () => {
         });
         nextStamp += 5;
       }
-      lastHp = p.hp;
     }
 
     const result = {
@@ -232,7 +241,6 @@ await page.evaluate(async () => {
       kills: engine.kills, bossDefeated: engine.bossDefeated,
       spawned, shotsFired, shotsPerSec: +(shotsFired / Math.max(1, engine.elapsed)).toFixed(2),
       avgEnemies: +(sumEnemies / Math.max(1, samples)).toFixed(1),
-      spawned, shotsFired, shotsPerSec: +(shotsFired / Math.max(1, engine.elapsed)).toFixed(2),
       peakEnemies, peakProjectiles,
       stacks: { ...engine.stacks },
       timeline,

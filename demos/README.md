@@ -114,4 +114,14 @@ ffmpeg は `scripts/demo/node_modules/ffmpeg` を使います。無い場合は 
 
 ## 過去のバージョン
 
-`demos/index.json` が正です。`promo/echo-abyss-short.mp4`（初期の完成プロモ）はこの仕組み以前の成果物として残しています。
+`demos/index.json` が正です。`promo/echo-abyss-short.mp4`（初期の完成プロモ）はこの仕組み以前の成果物として残しており、生成スクリプトは `scripts/archive/` にあります（Python と `/tmp` 前提のため通常運用では使いません）。
+
+## 容量の上限
+
+`demos/` は1バージョンあたり約 17MB（720p 14 クリップ + スチル + リール 8MB）増えます。リポジトリのクローンを重くしないため、次の順で間引きます。
+
+1. リール（`reel.mp4`）は派生ファイル。容量が厳しくなったら古いバージョンの `reel.mp4` だけ削除する。
+2. それでも厳しければ、古いバージョンのディレクトリを GitHub Release の添付（`v<tag>` など）へ移し、`demos/index.json` の該当エントリに `archiveUrl` を足してリンクだけ残す。
+3. シーン別クリップは 1 本あたり数十秒なので、原則として残す（SNS 投稿で再利用するため）。
+
+どの段階でも `demos/index.json` を先に更新し、README の表と食い違わせないこと。

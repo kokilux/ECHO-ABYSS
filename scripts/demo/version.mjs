@@ -114,10 +114,27 @@ execFileSync('node', ['scripts/demo/render.mjs', '--version', tag, '--resolution
 // Update the index that readers and the README link to.
 const indexPath = path.join(DEMOS_DIR, 'index.json');
 let index = { versions: [] };
-try { index = JSON.parse(await fs.readFile(indexPath, 'utf8')); } catch {}
+try {
+  index = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+} catch (error) {
+  if (error.code !== 'ENOENT') {
+    // A malformed index would otherwise be replaced silently, dropping every
+    // previous version entry.
+    console.error(`${path.relative(ROOT, indexPath)} is unreadable: ${error.message}`);
+    console.error('Fix or remove it before capturing, so history is not lost.');
+    process.exit(1);
+  }
+}
 
 const dir = path.join(DEMOS_DIR, tag, resolution);
-const manifest = JSON.parse(await fs.readFile(path.join(dir, 'clips.json'), 'utf8'));
+const manifestPath = path.join(dir, 'clips.json');
+let manifest;
+try {
+  manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+} catch (error) {
+  console.error(`Capture did not produce ${path.relative(ROOT, manifestPath)}: ${error.message}`);
+  process.exit(1);
+}
 const sizeOf = async name => (await fs.stat(path.join(dir, name))).size;
 const entry = {
   tag,

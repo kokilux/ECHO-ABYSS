@@ -105,7 +105,6 @@ const priorities = ['残響の同時召喚', '追加攻撃', '引力場', 'ダ�
 let drafts = 0;
 
 while ((Date.now() - started) / 1000 < duration) {
-  const elapsed = (Date.now() - started) / 1000;
   const state = await page.evaluate(() => {
     const engine = window.__ECHO__;
     const snapshot = engine.getDebugSnapshot();
