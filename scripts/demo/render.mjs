@@ -21,7 +21,16 @@ const version = option('version', 'unversioned');
 const resolution = option('resolution', '720p');
 const ffmpeg = process.env.FFMPEG_PATH ?? path.join('scripts', 'demo', 'node_modules', 'ffmpeg');
 const dir = path.join(DEMOS_DIR, version, resolution);
-const manifest = JSON.parse(await fs.readFile(path.join(dir, 'clips.json'), 'utf8'));
+const manifestPath = path.join(dir, 'clips.json');
+let manifest;
+try {
+  manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+} catch (error) {
+  console.error(`Could not read ${path.relative(process.cwd(), manifestPath)}.`);
+  console.error('Run scripts/demo/capture.mjs first (or version.mjs, which does both).');
+  console.error(String(error.message));
+  process.exit(1);
+}
 
 // ------------------------------------------------------------ contact sheet --
 const stills = manifest.clips.filter(clip => clip.poster);

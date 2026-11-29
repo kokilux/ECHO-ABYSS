@@ -6,11 +6,10 @@ import { beamSprite, buildBackgroundSprite, drawBeam, drawGlow, glowSprite, halo
 import type { BossKind } from './bosses';
 import { LEVELS, LEVEL_STARTING_MODIFIER, formatStage } from './levels';
 import type { LevelDefinition } from './levels';
-import {
-  applyInitialBonuses, awardStageClear, countBonusRanks,
-  readCampaignXp, readInitialBonuses, sanitizeBonusLoadout,
-} from './campaign';
+import { applyInitialBonuses, countBonusRanks, readInitialBonuses, sanitizeBonusLoadout } from './campaign';
 import type { BonusLoadout } from './campaign';
+import { readString, STORAGE_KEYS, writeString } from './storage';
+import { clearedStageScore, recordInfiniteCheckpoint, recordRun } from './records';
 import type {
   CoreId, Difficulty, DraftState, EngineStatus, GameMode, HudState, RunResult,
   Stats, ToastMessage, UpgradeDefinition,
@@ -37,6 +36,17 @@ export function getRunXpRequirement(level: number) {
 }
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+
+// Keyboard events are captured on window so the game keeps working without
+// focus. Text fields, buttons and dialogs still own their keys: the menu's
+// help panel and the sound toggle must stay reachable by keyboard.
+const isEditableTarget = (target: EventTarget | null) => {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  return target.isContentEditable || target.closest('[role="dialog"]') !== null;
+};
+
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 const distance = (ax: number, ay: number, bx: number, by: number) => Math.hypot(ax - bx, ay - by);
 const angleDelta = (a: number, b: number) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -71,6 +81,10 @@ const RAIL_LENGTH = 1750;
 const RAIL_NORMAL_DAMAGE = 30;
 const RAIL_EDGE_HP_FRACTION = 0.4;
 const RAIL_EDGE_DAMAGE_FLOOR = 4;
+// Independent projectile budgets. Friendly shots used to compete with enemy
+// fire for one pool, so a heavy build could starve incoming bullets.
+const FRIENDLY_PROJECTILE_LIMIT = 450;
+const ENEMY_PROJECTILE_LIMIT = 420;
 // NOVA BURST. The nova is a panic button rather than a damage tool: it clears
 // bullets, shoves bodies away and only needs to be worth the 7 s cooldown, so
 // it sits just above the reach of a contact hit instead of matching the rail.
@@ -80,10 +94,6 @@ const NOVA_DAMAGE_MULTIPLIER = 4;
 // bullets. Without this a single late-stage tank touch removes a third of the
 // frame before a draft can answer it.
 const CONTACT_DAMAGE_SCALE = 0.8;
-const angleInBucket = (angle: number, bucket: number) => {
-  const width = TAU / AIM_BUCKETS;
-  return Math.abs(angleDelta(bucket * width + width / 2, angle)) <= width / 2;
-};
 
 function hashSeed(seed: string) {
   let hash = 2166136261;
@@ -281,6 +291,7 @@ export class GameEngine {
   private backgroundSprite: HTMLCanvasElement | null = null;
   private shotCounter = 0;
   private dashHit = new Set<number>();
+  private lastProjectileDropAt = -Infinity;
   private shake = 0;
   private flash = 0;
   private slowMotion = 0;
@@ -436,7 +447,7 @@ export class GameEngine {
     this.shake = 0; this.flash = 0; this.slowMotion = 0; this.keys.clear();
     this.pointer = { x: W / 2, y: H / 2, down: false, inside: false, manualShots: 0 };
     this.firePointerId = null; this.pointerButtons = 0; this.touchMove = { x: 0, y: 0 };
-    this.tutorialEnabled = localStorage.getItem('echo-abyss-tutorial-complete') !== '1';
+    this.tutorialEnabled = readString(STORAGE_KEYS.tutorialComplete) !== '1';
     this.tutorialStep = this.tutorialEnabled ? 0 : 5;
     this.tutorialMoved = false; this.tutorialDashed = false; this.tutorialWeaponUsed = false;
     await this.sound.unlock();
@@ -586,7 +597,14 @@ export class GameEngine {
   }
 
   private onKeyDown = (event: KeyboardEvent) => {
-    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) event.preventDefault();
+    // Space and the arrows are the game's controls, so they must not scroll the
+    // page or re-trigger a focused button. Outside a run, though, the menu is a
+    // normal document: swallowing those keys there broke keyboard scrolling and
+    // Space/Enter activation of any focused button.
+    const isGameKey = ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code);
+    const editable = isEditableTarget(event.target);
+    if (isGameKey && this.status === 'running' && !editable) event.preventDefault();
+    if (editable) return;
     if (event.code === 'Escape') {
       if (this.status === 'running' || this.status === 'paused') this.togglePause();
       return;
@@ -811,7 +829,7 @@ export class GameEngine {
     }
     if (this.tutorialStep >= 5) {
       this.tutorialEnabled = false;
-      localStorage.setItem('echo-abyss-tutorial-complete', '1');
+      writeString(STORAGE_KEYS.tutorialComplete, '1');
       this.toast('PILOT LINK 100%', '操作リンク確立', 'ここからは、あなたの時間だ', 'cyan');
     }
   }
@@ -877,7 +895,7 @@ export class GameEngine {
               return;
             }
             this.checkpointScore = Math.floor(this.score);
-            this.checkpointNewBest = this.recordInfiniteRecords();
+            this.checkpointNewBest = recordInfiniteCheckpoint(this.checkpointScore, this.sector, this.difficulty);
             this.checkpointKind = 'sector';
             this.setStatus('checkpoint');
             this.sound.play('level');
@@ -1652,8 +1670,29 @@ export class GameEngine {
     else this.spawnFriendlyShot(echo.x, echo.y, angle, damage, 'echo', shot.kind);
   }
 
+  private countProjectiles(friendly: boolean) {
+    let count = 0;
+    for (const projectile of this.projectiles) if (projectile.friendly === friendly) count++;
+    return count;
+  }
+
+  // The cap is a safety valve, not a mechanic, so it is logged at most once
+  // every few seconds and never spams the toast stack.
+  private reportProjectileDrop(eyebrow: string, title: string, detail: string, tone: 'cyan' | 'coral' | 'gold') {
+    if (this.elapsed - this.lastProjectileDropAt < 6) return;
+    this.lastProjectileDropAt = this.elapsed;
+    this.toast(eyebrow, title, detail, tone);
+  }
+
   private spawnFriendlyShot(x: number, y: number, angle: number, damage: number, source: 'player' | 'echo', kind: 'bullet' | 'nova') {
-    if (this.projectiles.length > 450) return;
+    // Two separate budgets keep a bullet-hell build from eating the enemy's
+    // projectiles (which would silently make incoming fire vanish). When the
+    // budget is full the shot is dropped, so surface it once instead of
+    // leaving the player wondering why nothing came out.
+    if (this.countProjectiles(true) > FRIENDLY_PROJECTILE_LIMIT) {
+      this.reportProjectileDrop('FRAME OVERLOAD', '弾幕上限', '射撃が間引かれています', 'gold');
+      return;
+    }
     const p = this.player;
     const speed = p.stats.projectileSpeed * (kind === 'nova' ? 0.76 : 1);
     const life = (kind === 'nova' ? 0.82 : 1.2) * Math.pow(p.stats.projectileSpeed / 610, 0.55);
@@ -1703,7 +1742,10 @@ export class GameEngine {
   }
 
   private enemyShot(x: number, y: number, angle: number, speed: number, damage: number, radius: number, color = '#ff6078') {
-    if (this.projectiles.length > 480) return;
+    if (this.countProjectiles(false) > ENEMY_PROJECTILE_LIMIT) {
+      this.reportProjectileDrop('TARGET SATURATED', '敵弾上限', 'このフレームの敵弾は上限に達しています', 'coral');
+      return;
+    }
     this.projectiles.push({
       id: this.nextId++, x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
       radius, damage, life: 5, friendly: false, color, pierce: 0,
@@ -1936,7 +1978,7 @@ export class GameEngine {
     this.buildCheckpointShown = true;
     this.pendingBossDraft = false;
     this.checkpointScore = Math.floor(this.score);
-    this.checkpointNewBest = this.recordInfiniteRecords();
+    this.checkpointNewBest = recordInfiniteCheckpoint(this.checkpointScore, this.sector, this.difficulty);
     this.checkpointKind = 'build';
     this.setStatus('checkpoint');
     this.sound.play('level');
@@ -1975,59 +2017,33 @@ export class GameEngine {
     return { choices, stacks: { ...this.stacks }, rerolls: this.rerolls, reason };
   }
 
-  private recordInfiniteRecords() {
-    if (this.challenge) return false;
-    const bestKey = `echo-abyss-best-${this.difficulty}`;
-    const finalScore = Math.floor(this.score);
-    const previousBest = Number(localStorage.getItem(bestKey) ?? 0);
-    const newBest = finalScore > previousBest;
-    if (newBest) localStorage.setItem(bestKey, String(finalScore));
-    const bestSector = Number(localStorage.getItem('echo-abyss-best-sector') ?? 0);
-    if (this.sector > bestSector) localStorage.setItem('echo-abyss-best-sector', String(this.sector));
-    return newBest;
-  }
-
   private gameOver(victory = false) {
     if (this.status === 'gameover') return;
-    if (victory && this.challenge) this.score += 2500 * this.challenge.id + Math.max(0, this.player.hp) * 10;
+    const levelId = this.challenge?.id ?? null;
+    if (victory && levelId !== null) this.score = clearedStageScore(this.score, levelId, this.player.hp);
     else if (!victory) this.player.hp = 0;
     this.setStatus('gameover');
     this.sound.play(victory ? 'level' : 'gameover');
     this.shake = victory ? 12 : 25;
     if (victory) this.flash = 0.8;
-    const finalScore = Math.floor(this.score);
-    let newBest = false;
-    if (this.challenge) {
-      const bestKey = `echo-abyss-best-level-${this.challenge.id}`;
-      const previousBest = Number(localStorage.getItem(bestKey) ?? 0);
-      newBest = finalScore > previousBest;
-      if (newBest) localStorage.setItem(bestKey, String(finalScore));
-    } else {
-      newBest = this.recordInfiniteRecords() || (this.checkpointNewBest && this.checkpointScore === finalScore);
-    }
-    let xpEarned = 0;
-    let firstClear = false;
-    let totalXp = readCampaignXp();
-    if (this.challenge && victory) {
-      const reward = awardStageClear(this.challenge.id);
-      xpEarned = reward.xpEarned;
-      totalXp = reward.totalXp;
-      firstClear = reward.firstClear;
-      const unlocked = Number(localStorage.getItem('echo-abyss-unlocked-level') ?? 1);
-      const next = Math.min(LEVELS.length, this.challenge.id + 1);
-      if (next > unlocked) localStorage.setItem('echo-abyss-unlocked-level', String(next));
-    }
-    if (!this.runCounted) {
-      const runs = Number(localStorage.getItem('echo-abyss-runs') ?? 0);
-      localStorage.setItem('echo-abyss-runs', String(runs + 1));
-      this.runCounted = true;
-    }
+    const record = recordRun({
+      score: this.score,
+      sector: this.sector,
+      difficulty: this.difficulty,
+      levelId,
+      victory,
+      checkpointNewBest: this.checkpointNewBest,
+      checkpointScore: this.checkpointScore,
+      countRun: !this.runCounted,
+    }, LEVELS.length);
+    // A revived run keeps its single entry in the run counter.
+    this.runCounted = true;
     this.callbacks.onGameOver({
-      score: finalScore, sector: this.sector, elapsed: this.elapsed, kills: this.kills,
+      score: record.finalScore, sector: this.sector, elapsed: this.elapsed, kills: this.kills,
       level: this.level, echoes: this.echoesCreated, bestCombo: this.bestCombo,
       core: this.core, seed: this.seed, difficulty: this.difficulty,
-      gameMode: this.gameMode, challengeLevel: this.challenge?.id ?? 0, victory, newBest,
-      xpEarned, totalXp, firstClear,
+      gameMode: this.gameMode, challengeLevel: levelId ?? 0, victory, newBest: record.newBest,
+      xpEarned: record.xpEarned, totalXp: record.totalXp, firstClear: record.firstClear,
       reviveAvailable: !victory && !this.challenge && !this.reviveUsed,
     });
   }
@@ -2398,9 +2414,19 @@ export class GameEngine {
         }
       } else if (enemy.kind === 'tank') {
         ctx.lineWidth = 3.5;
-        ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = i * TAU / 6; const px = Math.cos(a) * r, py = Math.sin(a) * r; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); } ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = i * TAU / 6, px = Math.cos(a) * r, py = Math.sin(a) * r;
+          if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+        }
+        ctx.closePath(); ctx.fill(); ctx.stroke();
         ctx.lineWidth = 1.4;
-        ctx.beginPath(); for (let i = 0; i < 6; i++) { const a = i * TAU / 6; const px = Math.cos(a) * r * 0.72, py = Math.sin(a) * r * 0.72; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); } ctx.closePath(); ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < 6; i++) {
+          const a = i * TAU / 6, px = Math.cos(a) * r * 0.72, py = Math.sin(a) * r * 0.72;
+          if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+        }
+        ctx.closePath(); ctx.stroke();
         ctx.strokeRect(-r * 0.3, -r * 0.3, r * 0.6, r * 0.6);
       } else if (enemy.kind === 'splitter') {
         ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill(); ctx.stroke();
@@ -2409,7 +2435,10 @@ export class GameEngine {
         ctx.beginPath(); ctx.arc(-r * 0.34, 0, r * 0.23, 0, TAU); ctx.arc(r * 0.34, 0, r * 0.23, 0, TAU); ctx.fill();
       } else if (enemy.kind === 'weaver') {
         ctx.rotate(time * 0.8); ctx.beginPath();
-        for (let i = 0; i < 8; i++) { const a = i * TAU / 8; const rr = i % 2 ? r * 0.5 : r; i ? ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr) : ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+        for (let i = 0; i < 8; i++) {
+          const a = i * TAU / 8, rr = i % 2 ? r * 0.5 : r;
+          if (i) ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); else ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+        }
         ctx.closePath(); ctx.fill(); ctx.stroke();
         ctx.fillStyle = color;
         for (let i = 0; i < 6; i++) { const a = i * TAU / 6; ctx.beginPath(); ctx.arc(Math.cos(a) * r * 0.72, Math.sin(a) * r * 0.72, 2.2, 0, TAU); ctx.fill(); }
@@ -2485,7 +2514,8 @@ export class GameEngine {
       ctx.beginPath();
       for (let i = 0; i < 12; i++) {
         const angle = i * TAU / 12, radius = i % 2 ? r * 0.42 : r * 0.82;
-        i ? ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius) : ctx.moveTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+        if (i) ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+        else ctx.moveTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
       }
       ctx.closePath(); ctx.fill(); ctx.stroke();
       ctx.fillStyle = color; ctx.beginPath(); ctx.arc(0, 0, 12 + enemy.phase * 2, 0, TAU); ctx.fill();
@@ -2498,7 +2528,7 @@ export class GameEngine {
         ctx.beginPath();
         for (let i = 0; i < 6; i++) {
           const angle = i * TAU / 6, px = Math.cos(angle) * r * scale, py = Math.sin(angle) * r * scale;
-          i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+          if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
         }
         ctx.closePath(); ctx.fill(); ctx.stroke();
       }
@@ -2511,7 +2541,12 @@ export class GameEngine {
         ctx.beginPath(); ctx.arc(0, 0, r + ring * 15, 0, TAU); ctx.stroke(); ctx.restore();
       }
       ctx.setLineDash([]);
-      ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i * TAU / 8; const px = Math.cos(a) * r * 0.8, py = Math.sin(a) * r * 0.8; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); } ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const a = i * TAU / 8, px = Math.cos(a) * r * 0.8, py = Math.sin(a) * r * 0.8;
+        if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+      }
+      ctx.closePath(); ctx.fill(); ctx.stroke();
       ctx.rotate(-time * 0.8); ctx.fillStyle = color; ctx.beginPath(); ctx.arc(0, 0, 15 + enemy.phase * 3, 0, TAU); ctx.fill();
     }
     if ((kind === 'warden' || kind === 'choir') && enemy.fireTimer < 0.45) {

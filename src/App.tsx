@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowLeft, ArrowRight, AudioWaveform, Bomb, Check, ChevronRight,
   ChevronLeft, ChevronsRight, CircleDot, Clock3, Copy, CopyPlus, Cpu, Crosshair, Dices,
-  FastForward, Gamepad2, Gauge, Ghost, GitBranch, Heart, HeartPulse, Hexagon, Hourglass,
+  FastForward, Gamepad2, Gauge, GitBranch, Heart, HeartPulse, Hexagon, Hourglass,
   Infinity as InfinityIcon, Keyboard, Layers3, LocateFixed, Lock, Magnet, MousePointer2, MoveRight,
   MoveUpRight, Navigation, Minus, Pause, Play, Plus, Radio, RefreshCw, RotateCcw, ScanLine,
   Shield, ShieldCheck, SlidersHorizontal, Sparkles, Split, Swords, Timer, TimerReset, TrendingUp,
@@ -17,6 +17,7 @@ import {
   purchaseInitialBonus, readCampaignXp, readInitialBonuses, refundInitialBonus, resetInitialBonuses,
 } from './game/campaign';
 import type { BonusLoadout, InitialBonusId } from './game/campaign';
+import { initializeStorage, readInt, readString, STORAGE_KEYS, writeString } from './game/storage';
 import type {
   CoreId, Difficulty, DraftState, EngineStatus, GameMode, HudState, RunResult, ToastMessage,
 } from './game/types';
@@ -70,6 +71,7 @@ function CoreIcon({ core, size = 22 }: { core: CoreId; size?: number }) {
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<GameEngine | null>(null);
+  const toastTimers = useRef(new Set<number>());
   const [phase, setPhase] = useState<Phase>('menu');
   const [hud, setHud] = useState<HudState | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -85,26 +87,33 @@ function App() {
   const [bonusLoadout, setBonusLoadout] = useState<BonusLoadout>({});
   const [bonusEditor, setBonusEditor] = useState(false);
   const [seed, setSeed] = useState(createSeed);
-  const [sound, setSound] = useState(() => localStorage.getItem('echo-abyss-sound') !== 'off');
+  // The initializer runs during render, so storage must never throw here.
+  const [sound, setSound] = useState(() => readString(STORAGE_KEYS.sound) !== 'off');
   const [help, setHelp] = useState(false);
   const [bestScore, setBestScore] = useState(0);
   const [bestSector, setBestSector] = useState(0);
 
   const refreshRecords = () => {
+    // readInt clamps every value, so a corrupted profile cannot turn the stage
+    // list into "NaN / 100 UNLOCKED" or bypass the lock checks.
     setBestScore(Math.max(
-      Number(localStorage.getItem('echo-abyss-best-standard') ?? 0),
-      Number(localStorage.getItem('echo-abyss-best-abyss') ?? 0),
+      readInt(STORAGE_KEYS.bestScore('standard'), { min: 0, fallback: 0 }),
+      readInt(STORAGE_KEYS.bestScore('abyss'), { min: 0, fallback: 0 }),
     ));
-    setBestSector(Number(localStorage.getItem('echo-abyss-best-sector') ?? 0));
-    setUnlockedLevel(Math.max(1, Math.min(LEVELS.length, Number(localStorage.getItem('echo-abyss-unlocked-level') ?? 1))));
+    setBestSector(readInt(STORAGE_KEYS.bestSector, { min: 0, fallback: 0 }));
+    setUnlockedLevel(readInt(STORAGE_KEYS.unlockedLevel, { min: 1, max: LEVELS.length, fallback: 1 }));
     const xp = readCampaignXp();
     setCampaignXp(xp);
     setBonusLoadout(readInitialBonuses());
   };
 
   useEffect(() => {
+    initializeStorage();
     refreshRecords();
     if (!canvasRef.current) return;
+    // Copied so the cleanup closure is not flagged for reading a mutable ref,
+    // and so it always clears the same set even after other renders.
+    const timers = toastTimers.current;
     const engine = new GameEngine(canvasRef.current, {
       onHud: setHud,
       onStatus: status => setPhase(status),
@@ -112,15 +121,27 @@ function App() {
       onGameOver: runResult => { setResult(runResult); refreshRecords(); },
       onToast: toast => {
         setToasts(current => [...current.slice(-2), toast]);
-        window.setTimeout(() => setToasts(current => current.filter(item => item.id !== toast.id)), 3300);
+        const timer = window.setTimeout(() => {
+          timers.delete(timer);
+          setToasts(current => current.filter(item => item.id !== toast.id));
+        }, 3300);
+        timers.add(timer);
       },
     });
     engineRef.current = engine;
-    engine.setSound(sound);
+    // Sound is applied again by the effect below when the user toggles it; the
+    // engine only needs the value that was current at mount here.
+    engine.setSound(readString(STORAGE_KEYS.sound) !== 'off');
     if (import.meta.env.DEV) {
       (window as unknown as { __ECHO__: GameEngine }).__ECHO__ = engine;
     }
-    return () => { engine.destroy(); engineRef.current = null; };
+    return () => {
+      // Pending toast timers would otherwise call setState after unmount.
+      for (const timer of timers) window.clearTimeout(timer);
+      timers.clear();
+      engine.destroy();
+      engineRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -138,7 +159,7 @@ function App() {
   const toggleSound = () => {
     const next = !sound;
     setSound(next);
-    localStorage.setItem('echo-abyss-sound', next ? 'on' : 'off');
+    writeString(STORAGE_KEYS.sound, next ? 'on' : 'off');
     engineRef.current?.setSound(next);
   };
 
@@ -154,7 +175,14 @@ function App() {
     setToasts([]);
     setHelp(false);
     setBonusEditor(false);
-    void engineRef.current?.start(core, runDifficulty, runSeed, runMode, challenge, runMode === 'level' ? bonusLoadout : undefined);
+    // start() can reject (audio unlock, canvas loss). Without this catch the
+    // promise was dropped and the launch button appeared to do nothing.
+    void engineRef.current?.start(core, runDifficulty, runSeed, runMode, challenge, runMode === 'level' ? bonusLoadout : undefined)
+      .catch((error: unknown) => {
+        console.error('Failed to start run', error);
+        setPhase('menu');
+        setToasts([{ id: Date.now(), eyebrow: 'LAUNCH FAILED', title: '潜行を開始できませんでした', detail: 'ブラウザの音声設定を確認して、もう一度お試しください。', tone: 'coral' }]);
+      });
   };
 
   const revive = () => {

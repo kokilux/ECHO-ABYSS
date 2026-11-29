@@ -34,7 +34,7 @@ function scene(name, start, duration) {
   return output;
 }
 
-function card(name, duration, final = false) {
+function card(name, duration) {
   const output = path.join(segments, `${name}.mp4`);
   const fadeOut = Math.max(0, duration - 0.35).toFixed(2);
   run([

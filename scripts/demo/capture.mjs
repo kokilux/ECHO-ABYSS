@@ -224,7 +224,6 @@ async function stageScene(page, scene, size) {
     // makes the arena fill the window, so the recording is already 9:16 with no
     // crop and no bars.
     await page.evaluate(() => {
-      const view = window.__ECHO__.view;
       window.__DEMO__.zoom = 1.5;
       window.__DEMO__.tracking = false;
     });

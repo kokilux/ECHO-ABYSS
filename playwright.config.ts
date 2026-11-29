@@ -1,18 +1,31 @@
 import { defineConfig } from '@playwright/test';
-import chromiumBin, { inflate, setupLambdaEnvironment } from '@sparticuz/chromium';
 import path from 'node:path';
 
 // The npm-packaged Chromium keeps browser tests runnable in the sandbox without
 // downloading binaries from an external CDN. Regular Playwright installations
-// can still override this with PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.
-await inflate(path.resolve('node_modules/@sparticuz/chromium/bin/al2023.tar.br'));
-setupLambdaEnvironment('/tmp/al2023/lib');
-chromiumBin.setGraphicsMode = false;
-const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? await chromiumBin.executablePath();
-const args = chromiumBin.args.filter(arg => arg !== '--single-process' && arg !== '--in-process-gpu');
+// set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH; in that case nothing is unpacked and
+// @sparticuz/chromium is not even imported, so `--list` and CI stay fast and
+// portable across operating systems.
+const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+
+const executablePath =
+  override ??
+  (await (async () => {
+    const { default: chromiumBin, inflate, setupLambdaEnvironment } = await import('@sparticuz/chromium');
+    await inflate(path.resolve('node_modules/@sparticuz/chromium/bin/al2023.tar.br'));
+    setupLambdaEnvironment('/tmp/al2023/lib');
+    chromiumBin.setGraphicsMode = false;
+    return chromiumBin.executablePath();
+  })());
+
+const args = override
+  ? []
+  : (await import('@sparticuz/chromium')).default.args.filter((arg) => arg !== '--single-process' && arg !== '--in-process-gpu');
 
 export default defineConfig({
   testDir: './tests',
+  // Unit tests live in the same folder but are run by Vitest (see vitest.config.ts).
+  testMatch: '**/*.spec.ts',
   timeout: 45_000,
   expect: { timeout: 8_000 },
   fullyParallel: false,
